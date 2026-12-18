@@ -8,7 +8,7 @@ services:
     startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120
     envVars:
       - key: PYTHON_VERSION
-        value: 3.9.16
+        value: 3.12.8
       - key: PORT
         value: 10000
       - key: FLASK_ENV
@@ -16,7 +16,7 @@ services:
       # Add your secret env vars in Render dashboard:
       # - PINECONE_API_KEY
       # - GEMINI_API_KEY
-      # - HUGGINGFACE_TOKEN (optional)
+      # - GEMINI_MODEL (optional, default gemini-3.5-flash-lite)
     
     healthCheckPath: /health
     

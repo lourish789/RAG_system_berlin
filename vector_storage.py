@@ -3,20 +3,16 @@ from typing import List, Dict, Any, Union, Literal
 from pinecone import Pinecone
 from pydantic import BaseModel, Field
 
-# --- Placeholder Imports (You will replace these with your actual ML pipeline components) ---
-# Assuming a generic high-dimensional embedding model for the 1024-dimension index
-from langchain_community.embeddings import HuggingFaceBgeEmbeddings # Example for a BGE large model
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-# -----------------------------------------------------------------------------------------
+
+# Same embedding model and dimension as app.py queries with. (This used to embed
+# with a 1024-dim BGE model while app.py queried with 768-dim Gemini vectors, so
+# the two sides never matched.)
+from embeddings import EmbeddingService, embedding_model_name, gemini_api_key
 
 # --- Configuration ---
-# You'd typically load these from environment variables
 PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
-PINECONE_INDEX_NAME = "assess"
-PINECONE_DIMENSION = 1024
-# Set your embedding model here
-# Replace with the actual model that produces 1024-dim vectors
-EMBEDDING_MODEL_NAME = "BAAI/bge-large-en-v1.5" # Example
+PINECONE_INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "assess")
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
 
@@ -129,10 +125,7 @@ def ingest_documents_to_pinecone(
             # Add the text content to the metadata for observability/debugging retrieval
             chunk_metadata['text'] = chunk
 
-            # Generate the embedding (Conceptual step - replace with your model's call)
-            # embeddings = embedding_model.embed_documents([chunk])[0] # For a list of chunks
-            # For this example, we'll embed one by one or use a placeholder
-            embeddings = embedding_model.embed_query(chunk)
+            embeddings = embedding_model.embed_batch([chunk])[0]
 
 
             # Prepare the vector for upsert
@@ -173,12 +166,11 @@ def run_pinecone_ingestion_pipeline(audio_file_path: str, pdf_file_path: str):
         # Graceful Degradation (Part 3)
         return
 
-    # 2. Initialize the Embedding Model
-    # NOTE: You MUST use a model that outputs 1024-dimensional vectors.
+    # 2. Initialize the Embedding Model, sized to the index
     try:
-        # Conceptual placeholder for a 1024-dim model (e.g., BGE-large)
-        embedding_model = HuggingFaceBgeEmbeddings(model_name=EMBEDDING_MODEL_NAME)
-        print(f"✅ Initialized Embedding Model: {EMBEDDING_MODEL_NAME}")
+        dimension = int(pinecone_index.describe_index_stats().get("dimension"))
+        embedding_model = EmbeddingService(google_api_key=gemini_api_key(), dimension=dimension)
+        print(f"✅ Initialized Embedding Model: {embedding_model_name()} @ {dimension} dims")
     except Exception as e:
         print(f"❌ Error initializing embedding model: {e}")
         # Graceful Degradation (Part 3)

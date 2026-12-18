@@ -1,32 +1,19 @@
-# Core dependencies
+# Web server
 flask
+flask-cors
+gunicorn
+Werkzeug
 python-dotenv
 
 # Vector database and AI
-pinecone 
-pinecone-client
-google-generativeai
+# (Only "pinecone": the old "pinecone-client" package must not be installed
+# alongside it, or `import pinecone` fails.)
+pinecone>=5.0
+google-generativeai>=0.7.2
 
-# Embeddings - use specific versions that have wheels
-sentence-transformers
-langchain-google-genai
-torch
-transformers
-
-# Required by sentence-transformers
-numpy
-scipy
-scikit-learn
-tqdm
-huggingface-hub
-tokenizers
+# Ingestion (vector_storage.py)
+langchain-text-splitters
+pydantic>=2
 
 # Utilities
 requests
-urllib3
-certifi
-
-# For production
-gunicorn
-Werkzeug
-flask-cors
