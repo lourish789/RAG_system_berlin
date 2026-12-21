@@ -16,7 +16,7 @@ from pinecone import Pinecone
 import google.generativeai as genai
 
 # Embeddings
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from embeddings import EmbeddingService, gemini_api_key
 
 # --- Configuration and Logging ---
 logging.basicConfig(
@@ -54,45 +54,7 @@ class QueryResult:
     query_metadata: Dict[str, Any]
     retrieval_trace: Dict[str, Any]  # For observability
 
-# --- Embedding Service ---
-
-class EmbeddingService:
-    """Google-based embedding service (no model download required)"""
-    
-    def __init__(self, google_api_key: str):
-        logger.info("Initializing Google Embeddings API...")
-        try:
-            self.model = GoogleGenerativeAIEmbeddings(
-                model="models/embedding-001",
-                google_api_key=google_api_key
-            )
-            # Test embedding
-            test_embed = self.model.embed_query("test")
-            logger.info(f"✓ Embeddings initialized. Dimension: {len(test_embed)}")
-        except Exception as e:
-            logger.error(f"✗ Embedding initialization failed: {e}")
-            raise
-
-    def embed_single(self, text: str) -> List[float]:
-        """Generate embedding for a single text with error handling"""
-        try:
-            if not text or not text.strip():
-                raise ValueError("Empty text provided for embedding")
-            
-            embedding = self.model.embed_query(text[:8000])  # Limit length
-            return embedding
-        except Exception as e:
-            logger.error(f"Embedding error for text: {text[:50]}... - {e}")
-            raise
-
-    def embed_batch(self, texts: List[str]) -> List[List[float]]:
-        """Batch embedding for efficiency"""
-        try:
-            embeddings = self.model.embed_documents(texts)
-            return embeddings
-        except Exception as e:
-            logger.error(f"Batch embedding error: {e}")
-            raise
+# Embedding service lives in embeddings.py, shared with vector_storage.py.
 
 # --- Attribution Engine ---
 
@@ -108,28 +70,34 @@ class AttributionEngine:
         logger.info("=" * 70)
         
         try:
-            # Step 1: Initialize embeddings
-            logger.info("Step 1/3: Initializing embedding service...")
-            self.embedding_service = EmbeddingService(google_api_key=gemini_api_key)
-            logger.info("✓ Embeddings ready")
-
-            # Step 2: Connect to Pinecone
-            logger.info("Step 2/3: Connecting to vector database...")
+            # Step 1: Connect to Pinecone (first, so query vectors can be
+            # sized to the index: a dimension mismatch is rejected outright)
+            logger.info("Step 1/3: Connecting to vector database...")
             self.pc = Pinecone(api_key=pinecone_api_key)
             self.index = self.pc.Index(index_name)
-            
-            # Verify connection
+
             stats = self.index.describe_index_stats()
             total_vectors = stats.get('total_vector_count', 0)
+            dimension = int(stats.get('dimension') or os.getenv('PINECONE_DIMENSION', 768))
             logger.info(f"✓ Pinecone connected: {index_name}")
             logger.info(f"  - Total vectors: {total_vectors}")
-            logger.info(f"  - Dimension: {stats.get('dimension', 'unknown')}")
+            logger.info(f"  - Dimension: {dimension}")
+
+            # Step 2: Initialize embeddings (same model as vector_storage.py)
+            logger.info("Step 2/3: Initializing embedding service...")
+            self.embedding_service = EmbeddingService(
+                google_api_key=gemini_api_key, dimension=dimension
+            )
+            logger.info("✓ Embeddings ready")
 
             # Step 3: Initialize LLM
             logger.info("Step 3/3: Initializing language model...")
             genai.configure(api_key=gemini_api_key)
+            # gemini-1.5-flash is retired; override with GEMINI_MODEL.
+            self.llm_model_name = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')
+            logger.info(f"  - Model: {self.llm_model_name}")
             self.llm = genai.GenerativeModel(
-                'gemini-1.5-flash',
+                self.llm_model_name,
                 generation_config={
                     'temperature': 0.1,  # Low temperature for factual responses
                     'top_p': 0.95,
@@ -519,7 +487,7 @@ CORS(app, resources={
 # Configuration from environment variables
 CONFIG = {
     'pinecone_api_key': os.getenv('PINECONE_API_KEY'),
-    'gemini_api_key': os.getenv('GEMINI_API_KEY'),
+    'gemini_api_key': gemini_api_key(),  # GEMINI_API_KEY, or GOOGLE_API_KEY
     'index_name': os.getenv('PINECONE_INDEX_NAME', 'assess'),
 }
 
@@ -742,20 +710,34 @@ def init_services():
         return False
 
 
+_INIT_THREAD = None
+
+
+def start_background_init():
+    """Initialise services in a background thread, once per process.
+
+    Runs at import time, so it also happens under gunicorn (`gunicorn app:app`),
+    which never executes the `__main__` block below. Before this, production
+    workers never initialised and /query answered "initializing" forever.
+    """
+    global _INIT_THREAD
+    if _INIT_THREAD is None:
+        import threading
+        _INIT_THREAD = threading.Thread(target=init_services, daemon=True)
+        _INIT_THREAD.start()
+        logger.info("✓ Initialization thread started")
+
+
+start_background_init()
+
+
 if __name__ == "__main__":
     port = int(os.getenv('PORT', 8080))
-    
+
     logger.info("=" * 70)
     logger.info("BERLIN MEDIA ARCHIVE - RAG SYSTEM")
     logger.info(f"Starting server on port {port}")
     logger.info("=" * 70)
-    
-    # Start initialization in background
-    import threading
-    init_thread = threading.Thread(target=init_services, daemon=False)
-    init_thread.start()
-    
-    logger.info("✓ Initialization thread started")
     logger.info("✓ Server starting with CORS enabled")
     logger.info("=" * 70)
     
