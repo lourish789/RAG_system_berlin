@@ -13,10 +13,10 @@ from flask_cors import CORS
 
 # Vector database and AI
 from pinecone import Pinecone
-import google.generativeai as genai
+from google.genai import types as genai_types
 
-# Embeddings
-from embeddings import EmbeddingService, gemini_api_key
+# Embeddings (and the shared google-genai client)
+from embeddings import EmbeddingService, gemini_api_key, make_client
 
 # --- Configuration and Logging ---
 logging.basicConfig(
@@ -73,6 +73,7 @@ class AttributionEngine:
             # Step 1: Connect to Pinecone (first, so query vectors can be
             # sized to the index: a dimension mismatch is rejected outright)
             logger.info("Step 1/3: Connecting to vector database...")
+            _set_init_stage("connecting to Pinecone")
             self.pc = Pinecone(api_key=pinecone_api_key)
             self.index = self.pc.Index(index_name)
 
@@ -85,26 +86,21 @@ class AttributionEngine:
 
             # Step 2: Initialize embeddings (same model as vector_storage.py)
             logger.info("Step 2/3: Initializing embedding service...")
+            _set_init_stage("testing Gemini embeddings")
+            self.genai_client = make_client(gemini_api_key)
             self.embedding_service = EmbeddingService(
-                google_api_key=gemini_api_key, dimension=dimension
+                google_api_key=gemini_api_key, dimension=dimension, client=self.genai_client
             )
             logger.info("✓ Embeddings ready")
 
             # Step 3: Initialize LLM
             logger.info("Step 3/3: Initializing language model...")
-            genai.configure(api_key=gemini_api_key)
             # gemini-1.5-flash is retired; override with GEMINI_MODEL.
             self.llm_model_name = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')
             logger.info(f"  - Model: {self.llm_model_name}")
-            self.llm = genai.GenerativeModel(
-                self.llm_model_name,
-                generation_config={
-                    'temperature': 0.1,  # Low temperature for factual responses
-                    'top_p': 0.95,
-                    'top_k': 40,
-                    'max_output_tokens': 2048,
-                }
-            )
+            # Gemini 3.5 models reject temperature, top_p and top_k, so only the
+            # output length is set. The prompt itself keeps answers to the sources.
+            self.llm_config = genai_types.GenerateContentConfig(max_output_tokens=2048)
             logger.info("✓ Gemini LLM initialized")
 
             logger.info("=" * 70)
@@ -326,8 +322,12 @@ RESEARCH QUESTION: {question}
 Provide a detailed answer with proper citations:"""
 
             # Generate response
-            response = self.llm.generate_content(prompt)
-            answer_text = response.text.strip()
+            response = self.genai_client.models.generate_content(
+                model=self.llm_model_name, contents=prompt, config=self.llm_config
+            )
+            answer_text = (response.text or '').strip()
+            if not answer_text:
+                raise ValueError('Gemini returned no text')
             
             # Extract structured citations
             citations = self._extract_structured_citations(chunks)
@@ -495,6 +495,19 @@ CONFIG = {
 ATTRIBUTION_ENGINE = None
 INITIALIZATION_ERROR = None
 IS_INITIALIZING = True
+INIT_STAGE = "starting"
+
+# If start-up has not finished by then, /health and /status report it as an
+# error naming the stuck step, instead of "initializing" forever.
+INIT_TIMEOUT_SECONDS = int(os.getenv('INIT_TIMEOUT_SECONDS', '180'))
+
+# Render sets RENDER_GIT_COMMIT, which shows which commit is actually live.
+DEPLOYED_COMMIT = (os.getenv('RENDER_GIT_COMMIT') or '')[:7] or None
+
+
+def _set_init_stage(stage: str):
+    global INIT_STAGE
+    INIT_STAGE = stage
 
 @app.route('/', methods=['GET'])
 def health_check():
@@ -546,12 +559,12 @@ def health():
     global ATTRIBUTION_ENGINE, IS_INITIALIZING
     
     if IS_INITIALIZING:
-        return jsonify({"status": "initializing"}), 200
-    
+        return jsonify({"status": "initializing", "stage": INIT_STAGE, "commit": DEPLOYED_COMMIT}), 200
+
     if ATTRIBUTION_ENGINE:
-        return jsonify({"status": "healthy"}), 200
-    
-    return jsonify({"status": "unhealthy"}), 500
+        return jsonify({"status": "healthy", "commit": DEPLOYED_COMMIT}), 200
+
+    return jsonify({"status": "unhealthy", "commit": DEPLOYED_COMMIT}), 500
 
 
 @app.route('/status', methods=['GET'])
@@ -561,6 +574,8 @@ def status_check():
     
     return jsonify({
         "is_initializing": IS_INITIALIZING,
+        "init_stage": INIT_STAGE,
+        "commit": DEPLOYED_COMMIT,
         "engine_ready": ATTRIBUTION_ENGINE is not None,
         "has_error": INITIALIZATION_ERROR is not None,
         "error": str(INITIALIZATION_ERROR) if INITIALIZATION_ERROR else None,
@@ -694,7 +709,9 @@ def init_services():
             index_name=CONFIG['index_name']
         )
         
+        INITIALIZATION_ERROR = None  # clears a watchdog timeout if start-up finished late
         IS_INITIALIZING = False
+        _set_init_stage("ready")
         logger.info("=" * 70)
         logger.info("✓ SYSTEM READY FOR QUERIES")
         logger.info("=" * 70)
@@ -707,6 +724,7 @@ def init_services():
         logger.error("=" * 70)
         INITIALIZATION_ERROR = e
         IS_INITIALIZING = False
+        _set_init_stage(f"failed while {INIT_STAGE}")
         return False
 
 
@@ -725,7 +743,20 @@ def start_background_init():
         import threading
         _INIT_THREAD = threading.Thread(target=init_services, daemon=True)
         _INIT_THREAD.start()
+        threading.Thread(target=_init_watchdog, daemon=True).start()
         logger.info("✓ Initialization thread started")
+
+
+def _init_watchdog():
+    """Turn a hung start-up into a visible error naming the step it stuck on."""
+    global INITIALIZATION_ERROR, IS_INITIALIZING
+    _INIT_THREAD.join(INIT_TIMEOUT_SECONDS)
+    if _INIT_THREAD.is_alive():
+        INITIALIZATION_ERROR = TimeoutError(
+            f"Start-up did not finish within {INIT_TIMEOUT_SECONDS}s (stuck {INIT_STAGE})"
+        )
+        IS_INITIALIZING = False
+        logger.error(f"✗ {INITIALIZATION_ERROR}")
 
 
 start_background_init()
